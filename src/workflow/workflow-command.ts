@@ -760,6 +760,7 @@ export async function main(args: string[]): Promise<void> {
       await runRunState(subArgs);
       break;
     case 'run':
+    case 'resume-daemon':
     case 'status':
     case 'await':
     case 'gate':

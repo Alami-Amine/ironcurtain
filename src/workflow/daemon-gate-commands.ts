@@ -16,8 +16,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { statSync, existsSync } from 'node:fs';
+import { resolve, dirname, basename } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { resolveWorkflowPath } from './discovery.js';
@@ -353,6 +353,59 @@ function extractDiagnostics(data: unknown): unknown[] | undefined {
 // ---------------------------------------------------------------------------
 // `workflow run`
 // ---------------------------------------------------------------------------
+
+async function runResume(args: string[]): Promise<number> {
+  const parsed = parseGateArgs(args, {
+    json: { type: 'boolean' },
+    'ensure-daemon': { type: 'boolean' },
+  });
+  if (!parsed.ok) return parsed.exitCode;
+  const { mode, values, positionals } = parsed;
+
+  const baseDir = positionals[0];
+  if (!baseDir) {
+    emitText('Usage: ironcurtain workflow resume-daemon <baseDir> [--json] [--ensure-daemon]');
+    return EXIT_USAGE;
+  }
+
+  // Validate the checkpoint dir client-side before connecting (mirrors runRun's
+  // workspace pre-check), so a bad path fails fast without spawning a daemon.
+  const resolvedBaseDir = resolve(baseDir);
+  let isDirectory: boolean;
+  try {
+    isDirectory = statSync(resolvedBaseDir).isDirectory();
+  } catch {
+    isDirectory = false;
+  }
+  if (!isDirectory) {
+    return fail(mode, 'BASEDIR_NOT_DIRECTORY', { path: resolvedBaseDir });
+  }
+
+  // The checkpoint store layout is `{baseDir}/{workflowId}/checkpoint.json`. If
+  // the user points at a run dir (one directly containing `checkpoint.json` — as
+  // `~/.ironcurtain/workflow-runs/<id>` does), split it into the parent baseDir
+  // plus the explicit workflowId so the daemon loads that exact run rather than
+  // scanning for the "latest resumable" one. Otherwise treat the arg as a
+  // baseDir to scan.
+  const resumeParams: { baseDir: string; workflowId?: string } = existsSync(resolve(resolvedBaseDir, 'checkpoint.json'))
+    ? { baseDir: dirname(resolvedBaseDir), workflowId: basename(resolvedBaseDir) }
+    : { baseDir: resolvedBaseDir };
+
+  const client = await openClient(mode, values['ensure-daemon'] === true);
+  if (!client) return EXIT_ERROR;
+
+  try {
+    const result = await client.call<{ accepted: boolean; workflowId: string }>('workflows.resume', resumeParams);
+    if (!result.ok) return reportRpcError(mode, result);
+
+    const { workflowId } = result.payload;
+    emitJson(mode, { ok: true, workflowId, phase: 'running' });
+    emitText(`Resumed workflow ${workflowId} (use: ironcurtain workflow await ${workflowId})`);
+    return EXIT_OK;
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
 
 async function runRun(args: string[]): Promise<number> {
   const parsed = parseGateArgs(args, {
@@ -724,6 +777,8 @@ export async function runDaemonGateCommand(subcommand: string, args: string[]): 
   switch (subcommand) {
     case 'run':
       return runRun(args);
+    case 'resume-daemon':
+      return runResume(args);
     case 'status':
       return runStatus(args);
     case 'await':

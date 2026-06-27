@@ -46,6 +46,7 @@ import type { HostOnlyNetwork, NetworkTopology } from './network-topology.js';
 import type { ProviderKeyMapping } from './mitm-proxy.js';
 import { parseUpstreamBaseUrl, type AgentKind, type ProviderConfig, type UpstreamTarget } from './provider-config.js';
 import { getInternalNetworkName } from './platform.js';
+import { detectDockerRootless } from './docker-probe.js';
 import { cleanupContainers } from './container-lifecycle.js';
 import { clampDockerResources } from './resource-limits.js';
 import { errorMessage } from '../utils/error-message.js';
@@ -309,6 +310,8 @@ export interface DockerInfrastructure extends PreContainerInfrastructure {
   readonly sidecarContainerId?: string;
   /** Per-session `--internal` Docker network name (TCP mode only, macOS). */
   readonly internalNetwork?: string;
+  /** `--user` for exec'ing the agent; `'0:0'` under rootless Docker (see {@link ContainerResources}). */
+  readonly agentExecUser?: string;
 }
 
 /** Hosts that use Anthropic OAuth credentials when available. */
@@ -1000,11 +1003,31 @@ export function buildBundleLabels(core: Pick<PreContainerInfrastructure, 'bundle
  *
  * Exported for testability.
  */
-export function buildAgentUidRemap(useTcp: boolean): {
+export function buildAgentUidRemap(
+  useTcp: boolean,
+  rootless = false,
+): {
   readonly user: string | undefined;
   readonly env: Record<string, string>;
 } {
   if (useTcp) return { user: undefined, env: {} };
+  if (rootless) {
+    // Rootless Docker: container UID 0 maps to the host user, so host-owned
+    // bind mounts (workspace, conversation state) appear owned by container
+    // root. The agent must therefore run AS root to write them — and the
+    // codespace UID-remap is both unnecessary and harmful here (its
+    // `usermod -u`/`chown -R` is slow and mutates the codespace account out
+    // from under the concurrently-exec'd agent). So skip the remap entirely
+    // (no IRONCURTAIN_AGENT_UID/GID → the entrypoint block no-ops) and pin
+    // HOME to the bind-mounted state dir so root reads/writes it. The agent
+    // is exec'd as root via DockerInfrastructure.agentExecUser.
+    //
+    // IS_SANDBOX=1 is required because Claude Code refuses
+    // `--dangerously-skip-permissions` when running as root unless this
+    // sandbox escape hatch is set — which is exactly our case (the agent
+    // runs in a `--network=none` container).
+    return { user: '0:0', env: { HOME: '/home/codespace', IS_SANDBOX: '1' } };
+  }
   const uid = process.getuid?.() ?? 1000;
   const gid = process.getgid?.() ?? 1000;
   return {
@@ -1022,6 +1045,12 @@ export interface ContainerResources {
   readonly containerName: string;
   readonly sidecarContainerId?: string;
   readonly internalNetwork?: string;
+  /**
+   * `--user` value for exec'ing the agent into this container. `undefined`
+   * → `codespace` (the default, post UID-remap). `'0:0'` under rootless
+   * Docker, where the agent runs as root (see {@link buildAgentUidRemap}).
+   */
+  readonly agentExecUser?: string;
 }
 
 export interface CreateDockerInfrastructureOptions {
@@ -1247,7 +1276,12 @@ export async function createSessionContainers(
     // passing `--user 0:0` would actually break that translation,
     // so we leave the container running as the baked codespace user
     // and skip the env vars entirely.
-    const uidRemap = buildAgentUidRemap(core.useTcp);
+    // Rootless Docker maps container UID 0 to the host user; detect it so the
+    // agent runs as root (owning the host-owned bind mounts) and the slow,
+    // agent-disrupting codespace remap is skipped. Linux-only — macOS (useTcp)
+    // never uses the remap.
+    const rootless = !core.useTcp && (await detectDockerRootless());
+    const uidRemap = buildAgentUidRemap(core.useTcp, rootless);
 
     // Resource ceilings come from userConfig (defaults: 8 GB / 4 cpus) and
     // are clamped to fit the host. `null` in either field is preserved as
@@ -1310,6 +1344,7 @@ export async function createSessionContainers(
       containerName: mainContainerName,
       sidecarContainerId,
       internalNetwork,
+      agentExecUser: rootless ? '0:0' : undefined,
     };
   } catch (err) {
     // Best-effort cleanup of any resources created before the failure.

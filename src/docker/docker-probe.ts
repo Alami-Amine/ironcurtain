@@ -107,3 +107,24 @@ export async function checkDockerAvailable(execFileFn: ProbeExecFileFn = execFil
       `The daemon may be overloaded or starting up. Original error: ${baseMessage}`,
   };
 }
+
+/**
+ * Detects whether the Docker daemon is running in rootless mode. Under
+ * rootless, container UID 0 maps to the invoking host user, so host-owned
+ * bind mounts appear owned by container root and the agent must run as root
+ * to write them — the codespace UID-remap (issue #232) is the wrong model
+ * there (its `usermod`/`chown` is slow and races the agent). Best effort:
+ * returns false on any probe failure.
+ *
+ * @param execFileFn Optional `execFile` implementation for tests.
+ */
+export async function detectDockerRootless(execFileFn: ProbeExecFileFn = execFile): Promise<boolean> {
+  try {
+    const { stdout } = await execFileFn('docker', ['info', '--format', '{{json .SecurityOptions}}'], {
+      timeout: DOCKER_PROBE_TIMEOUT_MS,
+    });
+    return /rootless/.test(stdout);
+  } catch {
+    return false;
+  }
+}

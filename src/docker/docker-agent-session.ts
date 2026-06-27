@@ -287,7 +287,14 @@ export class DockerAgentSession implements Session {
       logger.info(`[docker-agent] exec: ${formatCommand(command)}`);
 
       const execStartMs = Date.now();
-      const { exitCode, stdout, stderr } = await this.infra.docker.exec(this.infra.containerId, command, execTimeout);
+      // `agentExecUser` is undefined (→ `codespace`) normally, `'0:0'` under
+      // rootless Docker where the agent runs as root (see buildAgentUidRemap).
+      const { exitCode, stdout, stderr } = await this.infra.docker.exec(
+        this.infra.containerId,
+        command,
+        execTimeout,
+        this.infra.agentExecUser,
+      );
       const execDurationMs = Date.now() - execStartMs;
       const timeoutLabel = execTimeout != null ? `${execTimeout}ms` : `${DEFAULT_EXEC_TIMEOUT_MS}ms (default)`;
       logger.info(

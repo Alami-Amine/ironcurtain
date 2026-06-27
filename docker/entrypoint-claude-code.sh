@@ -4,19 +4,32 @@
 # Non-PTY mode: CMD is "sleep infinity" (agent commands arrive via docker exec).
 # PTY mode: CMD is the socat PTY command from buildPtyCommand().
 
+# Bridge the MITM proxy UDS to local TCP (HTTPS_PROXY=127.0.0.1:18080) FIRST,
+# as root, BEFORE the UID remap below. When the host UID is not 1000 the remap
+# runs `usermod -u`, which recursively chowns the large codespace home dir and
+# can take many seconds; the agent connects to the proxy almost immediately and
+# must not race that. Running here as root (container UID 0) means socat owns
+# the root-owned UDS; `setsid` fully detaches the bridge so it survives the
+# remap's `exec runuser` re-exec. Guarded to the root pass so the post-remap
+# codespace pass does not start a second bridge. Polls briefly in case the
+# socket lands just after container start.
+if [ "$(id -u)" = "0" ]; then
+  setsid bash -c '
+    for _ in $(seq 1 300); do
+      if [ -S /run/ironcurtain/mitm-proxy.sock ]; then
+        exec socat TCP-LISTEN:18080,fork,reuseaddr UNIX-CONNECT:/run/ironcurtain/mitm-proxy.sock
+      fi
+      sleep 0.2
+    done
+  ' </dev/null >/dev/null 2>&1 &
+fi
+
 # Runtime UID/GID remap (Linux only). The shared helper renumbers the
 # baked codespace user/group to match the host UID/GID (issue #232) and
 # re-execs this entrypoint as codespace. Sourced so it shares this
 # script's $0/$@; see the helper for the full rationale (issues #232 and
 # #291). No-op on macOS and when already running as codespace.
 . /usr/local/bin/ironcurtain-uid-remap.sh
-
-# Bridge UDS to local TCP so HTTPS_PROXY works
-MITM_SOCK="/run/ironcurtain/mitm-proxy.sock"
-PROXY_PORT=18080
-if [ -S "$MITM_SOCK" ]; then
-  socat TCP-LISTEN:$PROXY_PORT,fork,reuseaddr UNIX-CONNECT:$MITM_SOCK &
-fi
 
 # Pre-seed .claude.json so Claude Code skips onboarding, trusts /workspace,
 # and doesn't prompt for API key approval.
